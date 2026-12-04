@@ -47,3 +47,12 @@ remoteWrite "<cluster>-cert" (tenant rancher-cert, keep x509_.*) for the Certifi
 ```bash
 bash <(curl -s https://raw.githubusercontent.com/Hayato360/Script/refs/heads/main/cert-install.sh)
 ```
+
+## Change remoteWrite tenant (X-Scope-OrgID)
+
+Lists every remoteWrite entry with its current tenant, then changes the tenant of the entries you pick
+(default rancher-health). Only the X-Scope-OrgID header changes. Backup + undo command printed.
+
+```bash
+bash <(curl -s https://raw.githubusercontent.com/Hayato360/Script/refs/heads/main/observe-tenant.sh)
+```
