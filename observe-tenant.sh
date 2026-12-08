@@ -9,8 +9,9 @@
 # Only the X-Scope-OrgID header changes: url, name, auth, regex, cluster, public_ip stay as they are.
 # Uses kubectl patch (no editor), saves a backup first, then checks Prometheus reloaded.
 #
-# Note: Grafana data source "Certificate Monitoring" reads tenant rancher-cert,
-#       dashboard "Rancher Health (Blackbox)" reads tenant rancher-health.
+# Note: dashboards "Certificate Monitoring" and "Rancher Health (Blackbox)" (Grafana org
+#       "Customer Dashboard") both read tenant rancher-health. x509_ sent to rancher-cert
+#       (older cert-install.sh) is NOT shown -> move that entry: NEW_TENANT=rancher-health SELECT=<n>
 #
 # Run on : a master node or the Rancher VM, as root, with kubeconfig of the cluster
 # Usage  : bash <(curl -s https://raw.githubusercontent.com/Hayato360/Script/refs/heads/main/observe-tenant.sh)
@@ -185,8 +186,8 @@ for i in "${SEL[@]}"; do
         fi
         CHANGED+=("$i")
         [[ "${R_URL[$i]}" != *"$OBSERVE_HOST"* ]] && warn "[$i] url is not $OBSERVE_HOST (${R_URL[$i]}) - are you sure?"
-        if [[ "${R_KEEP[$i]}" == *x509* && "$NEW_TENANT" != rancher-cert ]]; then
-                warn "[$i] sends x509_ -> after this, certs are NOT in 'Certificate Monitoring' (that data source reads rancher-cert)"
+        if [[ "${R_KEEP[$i]}" == *x509* && "$NEW_TENANT" != rancher-health ]]; then
+                warn "[$i] sends x509_ -> after this, certs are NOT in 'Certificate Monitoring' (that dashboard reads rancher-health)"
         fi
         if [[ "${R_KEEP[$i]}" == *probe* && "$NEW_TENANT" != rancher-health ]]; then
                 warn "[$i] sends probe_ -> after this, probes are NOT in 'Rancher Health (Blackbox)' (that dashboard reads rancher-health)"

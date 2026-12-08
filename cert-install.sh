@@ -5,8 +5,11 @@
 #   1. Helm chart enix/x509-certificate-exporter (ns of Prometheus, e.g. cattle-monitoring-system)
 #      - DaemonSet on control-plane nodes, reads cert files (default RKE2: /var/lib/rancher/rke2/server/tls/...)
 #      - ServiceMonitor labelled so Prometheus scrapes it
-#   2. remoteWrite "<cluster>-cert" -> metrics-gateway.olsxops.com, tenant rancher-cert, keep x509_.*
-#      (skipped if an entry to tenant rancher-cert already exists)
+#   2. remoteWrite "<cluster>-cert" -> metrics-gateway.olsxops.com, tenant rancher-health, keep x509_.*
+#      (skipped if an entry already sends x509_ to tenant rancher-health)
+#      The "Certificate Monitoring" dashboard (Grafana org "Customer Dashboard") reads tenant rancher-health,
+#      the same tenant as "Rancher Health (Blackbox)". x509_ sent to rancher-cert is NOT shown there.
+#      If x509_ already goes to another tenant, the script stops and tells you to run observe-tenant.sh.
 #      creates secret mimir-auth if missing (username default mimiradmin, password asked)
 #
 # Skips step 1 if an x509 exporter is already installed (asks).
@@ -21,7 +24,7 @@
 
 PATH=$PATH:/var/lib/rancher/rke2/bin:/usr/local/bin
 RW_URL=https://metrics-gateway.olsxops.com/api/v1/push
-CERT_TENANT=${CERT_TENANT:-rancher-cert}
+CERT_TENANT=${CERT_TENANT:-rancher-health}   # tenant the Certificate Monitoring dashboard reads
 SECRET=mimir-auth
 X509_RELEASE=x509-certificate-exporter
 WORKDIR=${WORKDIR:-/root/cert}
@@ -136,7 +139,7 @@ fi
 
 # remoteWrite entries to OLS
 NRW=$(pjp '{range .spec.remoteWrite[*]}{.url}{"\n"}{end}' | grep -c .)
-CERT_OK=""; FIRST_OLS=""; EXIST_NAMES=()
+CERT_OK=""; CERT_OTHER=""; FIRST_OLS=""; EXIST_NAMES=()
 for ((i=0; i<NRW; i++)); do
         n=$(pjp "{.spec.remoteWrite[$i].name}"); EXIST_NAMES+=("$n")
         u=$(pjp "{.spec.remoteWrite[$i].url}")
@@ -145,7 +148,8 @@ for ((i=0; i<NRW; i++)); do
         t=$(pjp "{.spec.remoteWrite[$i].headers.X-Scope-OrgID}")
         k=$(pjp "{.spec.remoteWrite[$i].writeRelabelConfigs[?(@.action==\"keep\")].regex}")
         info "remoteWrite[$i] $n tenant=${t:-none} keep=${k:-<all>}"
-        [[ "$t" == "$CERT_TENANT" && ( -z "$k" || "$k" == *x509_* ) ]] && CERT_OK=$i
+        if [[ "$t" == "$CERT_TENANT" && ( -z "$k" || "$k" == *x509_* ) ]]; then CERT_OK=$i
+        elif [[ "$k" == *x509_* ]]; then CERT_OTHER+="$i:${t:-none} "; fi
 done
 DEF_CLUSTER=""; DEF_PIP=""
 if [[ -n "$FIRST_OLS" ]]; then
@@ -154,8 +158,19 @@ if [[ -n "$FIRST_OLS" ]]; then
 fi
 [[ -z "$DEF_CLUSTER" ]] && DEF_CLUSTER=$(kubectl get nodes --no-headers | awk 'NR==1{print $1}' | sed -E 's/-(master|worker|control|cp|node)[^-]*(-[0-9]+)?$//I' | tr 'A-Z' 'a-z')
 if [[ -n "$CERT_OK" ]]; then ok "remoteWrite[$CERT_OK] already sends x509_ to tenant $CERT_TENANT"
+elif [[ -n "$CERT_OTHER" ]]; then
+        # an older cert-install.sh sent x509_ to rancher-cert: move that entry, do not add a duplicate
+        for e in $CERT_OTHER; do
+                warn "remoteWrite[${e%%:*}] sends x509_ to tenant '${e#*:}', but Certificate Monitoring reads '$CERT_TENANT' -> certs not shown"
+        done
+        SEL=$(for e in $CERT_OTHER; do printf '%s ' "${e%%:*}"; done); SEL=${SEL% }
+        info "Fix: move it to tenant $CERT_TENANT (only the X-Scope-OrgID header changes, backup + undo printed):"
+        info "  NEW_TENANT=$CERT_TENANT SELECT=\"$SEL\" bash <(curl -s https://raw.githubusercontent.com/Hayato360/Script/refs/heads/main/observe-tenant.sh)"
+        [[ -n "$SKIP_HELM" ]] && exit 1
+        warn "The exporter install below continues, but no new remoteWrite is added - run the command above after it"
 else warn "No remoteWrite sends x509_ to tenant $CERT_TENANT (Certificate Monitoring) -> will add one"; fi
 
+ADD_RW=""; [[ -z "$CERT_OK" && -z "$CERT_OTHER" ]] && ADD_RW=1   # add a new <cluster>-cert entry?
 [[ -n "$SKIP_HELM" && -n "$CERT_OK" ]] && { ok "Nothing to do - exporter and $CERT_TENANT remoteWrite already exist"; exit 0; }
 
 #############################################################
@@ -185,7 +200,7 @@ while :; do
         [[ "$CLUSTER_NAME" =~ ^[A-Za-z0-9._-]+$ ]] && break
         echo -e "  ${RED}Use letters, numbers, . _ - only${NC}"; CLUSTER_NAME=""
 done
-if [[ -z "$CERT_OK" ]]; then
+if [[ -n "$ADD_RW" ]]; then
         while :; do
                 ask PUBLIC_IP "2) public_ip" "$DEF_PIP"
                 [[ "$PUBLIC_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] && break
@@ -197,7 +212,7 @@ fi
 [[ -z "$SKIP_HELM" ]] && ask CERT_DIRS "3) cert dirs (space separated)" "$DEF_DIRS"
 
 NEED_SECRET=""
-if [[ -z "$CERT_OK" ]] && ! kubectl get secret -n "$PNS" "$SECRET" >/dev/null 2>&1; then
+if [[ -n "$ADD_RW" ]] && ! kubectl get secret -n "$PNS" "$SECRET" >/dev/null 2>&1; then
         warn "Secret $PNS/$SECRET not found -> will create it (manual step 'Create Secret')"
         ask MIMIR_USER "Mimir username" "mimiradmin"
         while [[ -z "$MIMIR_PASS" ]]; do read -r -s -p "  Mimir password (hidden, see manual 'Create Secret'): " MIMIR_PASS; echo ""; done
@@ -216,8 +231,9 @@ if [[ -z "$SKIP_HELM" ]]; then
 else
         info "x509 exporter: existing one kept"
 fi
+[[ -n "$CERT_OTHER" ]] && info "remoteWrite  : not added (x509_ goes to another tenant -> observe-tenant.sh)"
 [[ -n "$NEED_SECRET" ]] && info "Secret       : create $PNS/$SECRET (username=$MIMIR_USER)"
-if [[ -z "$CERT_OK" ]]; then
+if [[ -n "$ADD_RW" ]]; then
         info "remoteWrite  : add '$RW_NAME' tenant=$CERT_TENANT keep=x509_.* cluster=$CLUSTER_NAME public_ip=$PUBLIC_IP"
 fi
 echo ""
@@ -271,6 +287,8 @@ step "6. remoteWrite to OLS Observe (tenant $CERT_TENANT)"
 PATCHED=""
 if [[ -n "$CERT_OK" ]]; then
         ok "Already exists (remoteWrite[$CERT_OK]) - not changed"
+elif [[ -n "$CERT_OTHER" ]]; then
+        warn "Not added: x509_ already goes to another tenant - run observe-tenant.sh (command in step 2)"
 else
         kubectl get prometheus -n "$PNS" "$PNAME" -o yaml > "$WORKDIR/prometheus-$PNAME.$(date +%Y%m%d-%H%M%S).backup.yaml"
         if [[ -n "$NEED_SECRET" ]]; then

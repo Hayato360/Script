@@ -5,6 +5,7 @@
 # Checks one cluster for the tracking-sheet columns:
 #   Prometheus : is there a Prometheus (rancher-monitoring / kube-prometheus-stack)?
 #   Cert       : x509 metrics exist + remoteWrite to OLS Observe (Mimir) works
+#                + x509_ goes to tenant rancher-health (what Certificate Monitoring reads)
 #   Blackbox   : blackbox-exporter + Probe CRs exist, probes succeed, probe_* is pushed
 #
 # Run on : a master node or the Rancher VM, any user that has kubectl + kubeconfig
@@ -13,6 +14,7 @@
 # Optional env:
 #   KUBECONFIG=/path/kubeconfig   (auto: $KUBECONFIG, rke2.yaml, ~/.kube/config, /root/.kube/kubeconfig)
 #   CERT_WARN_DAYS=30             (warn when a cert expires within N days)
+#   CERT_TENANT=rancher-health  BB_TENANT=rancher-health   (tenants the dashboards read)
 #   OBSERVE_HOST=metrics-gateway.olsxops.com
 #
 # Only uses: kubectl get / kubectl exec "promtool query" (a read query) / curl HEAD.
@@ -25,7 +27,8 @@ PATH=$PATH:/var/lib/rancher/rke2/bin:/usr/local/bin
 CERT_WARN_DAYS=${CERT_WARN_DAYS:-30}
 OBSERVE_HOST=${OBSERVE_HOST:-metrics-gateway.olsxops.com}
 BB_TENANT=${BB_TENANT:-rancher-health}   # tenant (X-Scope-OrgID) the Blackbox dashboard reads
-X509_PUSH=""; PROBE_PUSH=""
+CERT_TENANT=${CERT_TENANT:-rancher-health}   # tenant the Certificate Monitoring dashboard reads (same data source)
+X509_PUSH=""; X509_OTHER=""; PROBE_PUSH=""
 
 bold=$(tput bold 2>/dev/null)
 normal=$(tput sgr0 2>/dev/null)
@@ -252,7 +255,7 @@ else
                         [[ -z "$RW_CLUSTER" ]] && warn "No cluster label relabel -> cannot tell clusters apart in Grafana"
                         [[ -z "$RW_PIP" ]] && warn "No public_ip label relabel"
                         # look at ALL entries to Observe: which tenant gets x509_ / probe_ ?
-                        X509_PUSH=0; PROBE_PUSH=0; PROBE_OTHER=""
+                        X509_PUSH=0; X509_OTHER=""; X509_OTHER_IDX=""; PROBE_PUSH=0; PROBE_OTHER=""
                         NRW=$(grep -c . <<<"$RW_URLS")
                         for ((j=0; j<NRW; j++)); do
                                 pj() { kubectl get prometheus -n "$PNS" "$PNAME" -o jsonpath="{.spec.remoteWrite[$j]$1}" 2>/dev/null; }
@@ -265,7 +268,10 @@ else
                                         js=$(pval "sum(rate(prometheus_remote_storage_samples_total{remote_name=\"$jn\"}[5m]))")
                                 fi
                                 info "remoteWrite[$j] name=$jn tenant=${jt:-none} keep=${jk:-<all>}  sent=${js:-0}/s"
-                                [[ -z "$jk" || "$jk" == *x509_* ]] && X509_PUSH=1
+                                if [[ -z "$jk" || "$jk" == *x509_* ]]; then
+                                        if [[ "$jt" == "$CERT_TENANT" ]]; then X509_PUSH=1
+                                        else X509_OTHER=${jt:-none}; X509_OTHER_IDX+="$j "; fi
+                                fi
                                 if [[ -z "$jk" || "$jk" == *probe_* ]]; then
                                         if [[ "$jt" == "$BB_TENANT" ]]; then
                                                 PROBE_PUSH=1
@@ -275,7 +281,14 @@ else
                                         else PROBE_OTHER=${jt:-none}; fi
                                 fi
                         done
-                        [[ $X509_PUSH -eq 1 ]] || warn "No remoteWrite keeps x509_ -> cert metrics NOT pushed"
+                        if [[ $X509_PUSH -eq 1 ]]; then
+                                ok "x509_* is pushed to tenant $CERT_TENANT (Certificate Monitoring)"
+                        elif [[ -n "$X509_OTHER" ]]; then
+                                warn "x509_* goes to tenant '$X509_OTHER', but Certificate Monitoring reads '$CERT_TENANT' -> certs not shown"
+                                info "Fix: NEW_TENANT=$CERT_TENANT SELECT=\"${X509_OTHER_IDX% }\" bash <(curl -s https://raw.githubusercontent.com/Hayato360/Script/refs/heads/main/observe-tenant.sh)"
+                        else
+                                warn "No remoteWrite keeps x509_ -> cert metrics NOT pushed"
+                        fi
                         if [[ $PROBE_PUSH -eq 1 ]]; then
                                 ok "probe_* is pushed to tenant $BB_TENANT (Blackbox dashboard)"
                         elif [[ -n "$PROBE_OTHER" ]]; then
@@ -385,7 +398,11 @@ else
                 RES_CERT="FAIL"; NOTE_CERT="มี cert metrics แต่ไม่ได้ส่งไป Observe"
         fi
         if [[ "$RES_CERT" == "OK" && "$X509_PUSH" == 0 && -n "$X509N" ]]; then
-                RES_CERT="FAIL"; NOTE_CERT="keep regex ไม่มี x509_"
+                if [[ -n "$X509_OTHER" ]]; then
+                        RES_CERT="FAIL"; NOTE_CERT="x509 ส่งไป tenant $X509_OTHER (dashboard อ่าน $CERT_TENANT) -> observe-tenant.sh"
+                else
+                        RES_CERT="FAIL"; NOTE_CERT="keep regex ไม่มี x509_"
+                fi
         fi
 fi
 

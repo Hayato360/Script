@@ -39,10 +39,15 @@ Asks only: name, cluster, public_ip. Creates secret mimir-auth if missing (asks 
 bash <(curl -s https://raw.githubusercontent.com/Hayato360/Script/refs/heads/main/observe-remotewrite.sh)
 ```
 
-## Cert monitoring (x509-certificate-exporter + remoteWrite tenant rancher-cert)
+## Cert monitoring (x509-certificate-exporter + remoteWrite tenant rancher-health)
 
 Installs enix/x509-certificate-exporter on control-plane nodes + ServiceMonitor, and adds
-remoteWrite "<cluster>-cert" (tenant rancher-cert, keep x509_.*) for the Certificate Monitoring dashboard.
+remoteWrite "<cluster>-cert" (tenant rancher-health, keep x509_.*) for the Certificate Monitoring dashboard.
+
+The Certificate Monitoring dashboard reads tenant **rancher-health** (same data source as the Blackbox
+dashboard). Clusters installed with an older version of this script send x509_ to tenant rancher-cert
+and do not show up: `observe-check.sh` reports Cert FAIL with the fix command, which is
+`NEW_TENANT=rancher-health SELECT=<n> observe-tenant.sh` (see below).
 
 ```bash
 bash <(curl -s https://raw.githubusercontent.com/Hayato360/Script/refs/heads/main/cert-install.sh)
